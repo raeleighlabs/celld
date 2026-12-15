@@ -2832,6 +2832,279 @@ async fn native_allocation_destroy_before_start_is_a_permanent_tombstone() {
 }
 
 #[tokio::test]
+async fn unchanged_inspection_rechecks_docker_without_rewriting_the_journal() {
+    let fixture = Fixture::new().await;
+    let journal = &fixture.engine().allocations;
+    let view = fixture
+        .call(AllocationRequest::Start(fixture.options("warm", false)))
+        .await;
+    let changes = || {
+        journal
+            .connection
+            .lock()
+            .unwrap()
+            .query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = changes();
+    let inspect = || AllocationRequest::Inspect("warm".into());
+    assert_eq!(fixture.call(inspect()).await.status, "running");
+    assert_eq!(
+        fixture
+            .call(AllocationRequest::Start(fixture.options("warm", false)))
+            .await
+            .status,
+        "running"
+    );
+    fixture
+        .engine()
+        .attach(&fixture.cell.scope, &fixture.cell.spec.class_name)
+        .await
+        .unwrap();
+    assert_eq!(changes(), before);
+    let id = view.container_id.unwrap();
+    fixture
+        .daemon
+        .state
+        .lock()
+        .unwrap()
+        .containers
+        .get_mut(&id)
+        .unwrap()["State"] = json!({"Running":false,"Status":"exited"});
+    assert_eq!(fixture.call(inspect()).await.status, "exited");
+    assert!(changes() > before);
+    assert_eq!(
+        journal
+            .get(&fixture.cell.scope, "warm")
+            .unwrap()
+            .unwrap()
+            .status,
+        "exited"
+    );
+}
+
+#[tokio::test]
+async fn read_only_journal_refuses_running_observation_and_attachment() {
+    let fixture = Fixture::new().await;
+    let engine = fixture.engine();
+    let cell = &fixture.cell;
+    let view = fixture
+        .call(AllocationRequest::Start(
+            fixture.options("read-only", false),
+        ))
+        .await;
+    let run = cell.current_run();
+    for _ in 0..3 {
+        let target = engine
+            .allocation_duplex_target(
+                &cell.scope,
+                Some(fixture.activation().epoch),
+                "read-only",
+                8080,
+            )
+            .unwrap();
+        engine
+            .allocations
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only=ON")
+            .unwrap();
+        let inspect = engine
+            .allocation_request(cell.clone(), AllocationRequest::Inspect("read-only".into()))
+            .unwrap();
+        assert!(inspect.await.unwrap().is_err());
+        assert!(target.revoked.is_cancelled());
+        assert!(cell.address(8080).is_err());
+        assert!(engine
+            .attach(&cell.scope, &cell.spec.class_name)
+            .await
+            .is_err());
+        assert!(cell.address(8080).is_err());
+        engine
+            .allocations
+            .connection
+            .lock()
+            .unwrap()
+            .execute_batch("PRAGMA query_only=OFF")
+            .unwrap();
+        let attached = engine
+            .attach(&cell.scope, &cell.spec.class_name)
+            .await
+            .unwrap();
+        assert!(attached.address(8080).is_ok());
+        assert_eq!(attached.current_run(), run);
+    }
+    assert_eq!(fixture.create_count(), 1);
+    fixture
+        .daemon
+        .state
+        .lock()
+        .unwrap()
+        .containers
+        .get_mut(&view.container_id.unwrap())
+        .unwrap()["State"] = json!({"Running":false,"Status":"exited"});
+    fixture.daemon.changed.notify_waiters();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), engine.monitor(cell, run))
+            .await
+            .unwrap()
+            .unwrap(),
+        137
+    );
+    assert_eq!(
+        fixture
+            .daemon
+            .state
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|(_, path, _)| path.ends_with("/wait"))
+            .count(),
+        1
+    );
+    assert!(!cell.running());
+}
+
+#[tokio::test]
+async fn invalid_journal_revokes_routes_but_unknown_ids_do_not() {
+    for destroy in [false, true] {
+        let fixture = Fixture::new().await;
+        let engine = fixture.engine();
+        let cell = &fixture.cell;
+        fixture
+            .call(AllocationRequest::Start(fixture.options("live", false)))
+            .await;
+        let target = engine
+            .allocation_duplex_target(&cell.scope, Some(fixture.activation().epoch), "live", 8080)
+            .unwrap();
+        let missing = engine
+            .allocation_request(cell.clone(), AllocationRequest::Inspect("missing".into()))
+            .unwrap();
+        assert!(missing.await.unwrap().is_err());
+        assert!(cell.address(8080).is_ok());
+        assert!(!target.revoked.is_cancelled());
+        engine
+            .allocations
+            .connection
+            .lock()
+            .unwrap()
+            .execute("UPDATE identity SET root=zeroblob(32)", [])
+            .unwrap();
+        if destroy {
+            assert!(engine
+                .allocation_request(cell.clone(), AllocationRequest::Destroy("live".into()))
+                .is_err());
+        } else {
+            let inspect = engine
+                .allocation_request(cell.clone(), AllocationRequest::Inspect("live".into()))
+                .unwrap();
+            assert!(inspect.await.unwrap().is_err());
+        }
+        assert!(target.revoked.is_cancelled());
+        assert!(cell.address(8080).is_err());
+    }
+}
+
+#[tokio::test]
+async fn late_inspection_cannot_restore_a_route_revoked_by_exit() {
+    let fixture = Fixture::new().await;
+    let engine = fixture.engine();
+    let cell = &fixture.cell;
+    let view = fixture
+        .call(AllocationRequest::Start(fixture.options("exit", false)))
+        .await;
+    let run = cell.current_run();
+    let gate = Gate::new();
+    fixture.daemon.state.lock().unwrap().image_gate = Some(gate.clone());
+    let inspect = engine
+        .allocation_request(cell.clone(), AllocationRequest::Inspect("exit".into()))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    let mut exit = cell.exit.subscribe();
+    fixture
+        .daemon
+        .state
+        .lock()
+        .unwrap()
+        .containers
+        .get_mut(&view.container_id.unwrap())
+        .unwrap()["State"] = json!({"Running":false,"Status":"exited"});
+    fixture.daemon.changed.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), exit.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    gate.open();
+    assert!(inspect.await.unwrap().is_err());
+    assert_eq!(cell.current_run(), run);
+    assert!(cell.address(8080).is_err());
+    assert!(engine
+        .allocation_duplex_target(&cell.scope, Some(fixture.activation().epoch), "exit", 8080)
+        .is_err());
+    assert_eq!(
+        fixture
+            .call(AllocationRequest::Inspect("exit".into()))
+            .await
+            .status,
+        "exited"
+    );
+}
+
+#[tokio::test]
+async fn running_inspection_rejects_a_seal_broken_during_docker_verification() {
+    let fixture = Fixture::new().await;
+    let engine = fixture.engine();
+    let cell = fixture.cell.clone();
+    fixture
+        .call(AllocationRequest::Start(fixture.options("warm", false)))
+        .await;
+    let gate = Gate::new();
+    fixture.daemon.state.lock().unwrap().image_gate = Some(gate.clone());
+    let pending = engine
+        .allocation_request(cell.clone(), AllocationRequest::Inspect("warm".into()))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .unwrap();
+    engine
+        .allocations
+        .connection
+        .lock()
+        .unwrap()
+        .execute("UPDATE identity SET root=zeroblob(32)", [])
+        .unwrap();
+    gate.open();
+    let result = tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(result.is_err());
+    assert!(!cell.running());
+    assert!(cell.address(8080).is_err());
+}
+
+#[test]
+fn snapshot_encoding_preserves_v1_bytes() {
+    let all: Vec<_> = (0..=255u8).collect();
+    let mut encoded = Vec::new();
+    for (kind, body, mac) in [
+        ("attempt", all.as_slice(), &all[..32]),
+        ("legacy", all.as_slice(), &[]),
+        ("scope", &[], &[]),
+    ] {
+        let scope = "quoted\"\\\n🍊";
+        let mut original = serde_json::to_vec(&(kind, scope, "id", body, mac)).unwrap();
+        original.push(b'\n');
+        snapshot_row(&mut encoded, kind, scope, "id", body, mac).unwrap();
+        assert_eq!(encoded, original);
+    }
+}
+
+#[tokio::test]
 async fn native_allocation_failed_delete_and_lost_delete_reply_are_retryable() {
     let fixture = Fixture::new().await;
     fixture
@@ -3448,6 +3721,7 @@ async fn native_allocation_late_observation_preserves_cleanup_status_in_reply_an
             AllocationRequest::Destroy("observe-intent".to_string()),
         )
         .is_err());
+    assert!(fixture.cell.address(8080).is_err());
     gate.open();
     let result = tokio::time::timeout(Duration::from_secs(5), inspect)
         .await

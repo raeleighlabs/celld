@@ -259,6 +259,17 @@ async fn sandbox_journalled_prepare_create_start_release_and_cleanup() {
     assert_eq!(release_bytes(&record)[0], b'1');
     assert!(control.host_checks.load(Ordering::SeqCst) >= 3);
     fixture.reopen().await.unwrap();
+    let changes = || {
+        fixture
+            .engine()
+            .allocations
+            .connection
+            .lock()
+            .unwrap()
+            .query_row("SELECT total_changes()", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = changes();
     assert_eq!(
         fixture
             .call(AllocationRequest::Inspect("complete".into()))
@@ -266,6 +277,7 @@ async fn sandbox_journalled_prepare_create_start_release_and_cleanup() {
             .status,
         "running"
     );
+    assert_eq!(changes(), before);
     assert_eq!(fixture.create_count(), 1);
     assert_eq!(
         fixture
