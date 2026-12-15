@@ -12,6 +12,41 @@ use std::path::Path;
 pub(super) const DEADLINE: Duration = Duration::from_secs(30);
 const ATTEMPT_LABEL: &str = "celld.allocation.attempt";
 
+// The v1 seal encodes each blob as a JSON array of decimal bytes. Keep the
+// exact wire representation without invoking the serializer for every byte.
+fn append_blob(out: &mut Vec<u8>, bytes: &[u8]) {
+    static DECIMAL: std::sync::LazyLock<[String; 256]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|n| format!("{n},")));
+    out.push(b'[');
+    let decimal = &*DECIMAL;
+    for &byte in bytes {
+        out.extend_from_slice(decimal[usize::from(byte)].as_bytes());
+    }
+    if !bytes.is_empty() {
+        out.pop();
+    }
+    out.push(b']');
+}
+
+fn snapshot_row(
+    out: &mut Vec<u8>,
+    kind: &str,
+    scope: &str,
+    id: &str,
+    body: &[u8],
+    mac: &[u8],
+) -> anyhow::Result<()> {
+    out.clear();
+    serde_json::to_writer(&mut *out, &(kind, scope, id))?;
+    out.pop();
+    out.push(b',');
+    append_blob(out, body);
+    out.push(b',');
+    append_blob(out, mac);
+    out.extend_from_slice(b"]\n");
+    Ok(())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AllocationOptions {
@@ -519,7 +554,7 @@ impl Journal {
     }
 
     fn snapshot_mac(&self, connection: &Connection) -> anyhow::Result<Vec<u8>> {
-        let mut statement = connection.prepare("SELECT 'scope', scope, mode, X'', X'' FROM scopes UNION ALL SELECT 'attempt', scope, id, body, mac FROM attempts UNION ALL SELECT 'legacy', scope, '', body, X'' FROM legacy_owned ORDER BY 1, 2, 3")?;
+        let mut statement = connection.prepare_cached("SELECT 'scope', scope, mode, X'', X'' FROM scopes UNION ALL SELECT 'attempt', scope, id, body, mac FROM attempts UNION ALL SELECT 'legacy', scope, '', body, X'' FROM legacy_owned ORDER BY 1, 2, 3")?;
         let rows = statement.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -530,9 +565,11 @@ impl Journal {
             ))
         })?;
         let mut hash = Sha256::new();
+        let mut encoded = Vec::new();
         for row in rows {
-            hash.update(serde_json::to_vec(&row?)?);
-            hash.update(b"\n");
+            let (kind, scope, id, body, mac) = row?;
+            snapshot_row(&mut encoded, &kind, &scope, &id, &body, &mac)?;
+            hash.update(&encoded);
         }
         Ok(self.mac(b"allocation-journal-v1", &hash.finalize()))
     }
@@ -610,7 +647,8 @@ impl Journal {
 
     fn records(&self, connection: &Connection) -> anyhow::Result<Vec<Record>> {
         self.verify_seal(connection)?;
-        let mut statement = connection.prepare("SELECT scope, id, body, mac FROM attempts")?;
+        let mut statement =
+            connection.prepare_cached("SELECT scope, id, body, mac FROM attempts")?;
         let rows = statement.query_map([], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?;
@@ -714,9 +752,8 @@ impl Journal {
 
     fn mode(connection: &Connection, scope: &str) -> anyhow::Result<Option<String>> {
         let mode: Option<String> = connection
-            .query_row("SELECT mode FROM scopes WHERE scope=?1", [scope], |row| {
-                row.get(0)
-            })
+            .prepare_cached("SELECT mode FROM scopes WHERE scope=?1")?
+            .query_row([scope], |row| row.get(0))
             .optional()?;
         anyhow::ensure!(
             mode.as_deref()
@@ -966,9 +1003,14 @@ impl Journal {
     }
 
     fn save(&self, record: &mut Record) -> anyhow::Result<()> {
+        self.save_checked(record, false)
+    }
+
+    fn save_checked(&self, record: &mut Record, observation: bool) -> anyhow::Result<()> {
         self.check()?;
         let mut connection = self.connection.lock().unwrap();
-        let tx = connection.transaction()?;
+        // Even an unchanged observation requires admission as a journal writer.
+        let tx = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let current = self
             .records(&tx)?
             .into_iter()
@@ -977,6 +1019,17 @@ impl Journal {
         record.destroy_requested |= current.destroy_requested;
         if record.destroy_requested && !matches!(record.status.as_str(), "destroyed" | "unknown") {
             record.status = "cleanupPending".to_string();
+        }
+        // The sealed transaction above must still run after Docker replies.
+        // A destroy reservation can race the observation under the lifecycle lock.
+        if observation
+            && record.status == "running"
+            && record.create_confirmed
+            && !record.destroy_requested
+            && serde_json::to_vec(&current)? == serde_json::to_vec(record)?
+        {
+            tx.commit()?;
+            return Ok(());
         }
         self.put(&tx, record)?;
         self.seal(&tx)?;
@@ -1437,16 +1490,19 @@ impl ContainerEngine {
                     fresh
                 }
                 AllocationRequest::Destroy(id) => {
-                    let fresh = self.allocations.reserve(&cell, None, id, &policy)?;
-                    let record = self.allocations.get(&cell.scope, id)?;
                     let mut state = cell.state.lock().unwrap();
-                    if record.is_some_and(|record| {
-                        record.container_id.is_some()
-                            && record.container_id == state.allocation_container
-                    }) {
-                        state.revoke_duplex();
+                    if self
+                        .allocations
+                        .get(&cell.scope, id)
+                        .inspect_err(|_| state.revoke_route())?
+                        .is_some_and(|record| {
+                            record.container_id.is_some()
+                                && record.container_id == state.allocation_container
+                        })
+                    {
+                        state.revoke_route();
                     }
-                    fresh
+                    self.allocations.reserve(&cell, None, id, &policy)?
                 }
                 AllocationRequest::Inspect(id) => {
                     valid_id(id)?;
@@ -1493,7 +1549,10 @@ impl ContainerEngine {
                 AllocationRequest::Inspect(id) => match engine.allocations.get(&cell.scope, &id) {
                     Ok(Some(record)) => engine.observe_allocation(&cell, record).await,
                     Ok(None) => Err(anyhow!("allocation id is unknown")),
-                    Err(error) => Err(error),
+                    Err(error) => {
+                        cell.state.lock().unwrap().revoke_route();
+                        Err(error)
+                    }
                 },
                 AllocationRequest::Destroy(id) => {
                     engine.destroy_allocation_locked(&cell, &id).await
@@ -1815,6 +1874,7 @@ impl ContainerEngine {
         if matches!(record.status.as_str(), "destroyed" | "failed" | "reserved") {
             return Ok(record.view(None));
         }
+        let route = cell.state.lock().unwrap().duplex_revocation.clone();
         let info = match self.verified_container(&record).await {
             Ok(Some(info)) => info,
             Ok(None) => return self.unknown(record, "containerNotObserved"),
@@ -1871,29 +1931,34 @@ impl ContainerEngine {
             record.status = if running { "running" } else { "exited" }.to_string();
             record.reason = None;
         }
-        self.allocations.save(&mut record)?;
-        if record.create_confirmed && record.status == "running" {
-            let adopted = !cell.running()
-                || cell.state.lock().unwrap().allocation_container != record.container_id;
-            let run = if adopted {
-                cell.begin_run()
-            } else {
-                cell.current_run()
-            };
-            {
-                let mut state = cell.state.lock().unwrap();
-                state.allocation_container = record.container_id.clone();
-                state.running = true;
-                state.address = address_of(&info);
-            }
-            if adopted {
-                self.watch_exit(cell, run);
-            }
-        } else {
+        let adopted = {
             let mut state = cell.state.lock().unwrap();
-            state.running = false;
-            state.revoke_duplex();
-            state.address = Address::None;
+            if let Err(error) = self.allocations.save_checked(&mut record, true) {
+                state.revoke_route();
+                return Err(error);
+            }
+            if record.create_confirmed && record.status == "running" {
+                // The exit watcher can revoke this run while Docker is answering.
+                // Do not re-adopt its old address from that response.
+                anyhow::ensure!(
+                    !route.is_cancelled(),
+                    "allocation route changed during observation"
+                );
+                let adopt =
+                    !state.watching_exit || state.allocation_container != record.container_id;
+                let run = adopt.then(|| state.begin_run());
+                state.running = true;
+                state.allocation_container = record.container_id.clone();
+                state.address = address_of(&info);
+                run
+            } else {
+                state.revoke_route();
+                None
+            }
+        };
+        if let Some(run) = adopted {
+            cell.exit.send_replace(None);
+            self.watch_exit(cell, run);
         }
         Ok(record.view(Some(observation)))
     }
@@ -1983,6 +2048,7 @@ impl ContainerEngine {
             state.running = false;
             state.address = Address::None;
             state.allocation_container = None;
+            state.watching_exit = false;
             state.run
         };
         cell.exit.send_replace(Some((run, Ok(137))));

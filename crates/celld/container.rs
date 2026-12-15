@@ -212,6 +212,8 @@ struct CellState {
     /// Bumped per start so a wait from a previous run cannot report for
     /// this one.
     run: u64,
+    // A journal refusal revokes routing, not the outstanding Docker wait.
+    watching_exit: bool,
     allocation_container: Option<String>,
     allocation_admitted: bool,
     activation_epoch: u64,
@@ -225,6 +227,21 @@ struct CellState {
 }
 
 impl CellState {
+    fn revoke_route(&mut self) {
+        self.running = false;
+        self.address = Address::None;
+        self.revoke_duplex();
+    }
+
+    fn begin_run(&mut self) -> u64 {
+        self.revoke_duplex();
+        self.run += 1;
+        self.watching_exit = false;
+        self.running = true;
+        self.address = Address::None;
+        self.run
+    }
+
     fn revoke_duplex(&mut self) {
         self.duplex_revocation.cancel();
         self.duplex_revocation = tokio_util::sync::CancellationToken::new();
@@ -302,13 +319,7 @@ impl CellContainer {
     /// effect runs, or the monitor would find the previous run's exit and
     /// report the new container dead on arrival.
     pub fn begin_run(&self) -> u64 {
-        let mut state = self.state.lock().unwrap();
-        state.revoke_duplex();
-        state.run += 1;
-        state.running = true;
-        state.address = Address::None;
-        let run = state.run;
-        drop(state);
+        let run = self.state.lock().unwrap().begin_run();
         self.exit.send_replace(None);
         run
     }
@@ -1292,9 +1303,7 @@ impl ContainerEngine {
         if let Err(error) = &result {
             let mut state = cell.state.lock().unwrap();
             if state.run == run {
-                state.running = false;
-                state.revoke_duplex();
-                state.address = Address::None;
+                state.revoke_route();
                 cell.exit
                     .send_replace(Some((run, Err(format!("{error:#}")))));
             }
@@ -1513,8 +1522,16 @@ impl ContainerEngine {
     fn watch_exit(&self, cell: &Arc<CellContainer>, run: u64) {
         let docker = self.docker.clone();
         let cell_ = cell.clone();
-        let Some(target) = cell.state.lock().unwrap().allocation_container.clone() else {
-            return;
+        let target = {
+            let mut state = cell.state.lock().unwrap();
+            if state.run != run || state.watching_exit {
+                return;
+            }
+            let Some(target) = state.allocation_container.clone() else {
+                return;
+            };
+            state.watching_exit = true;
+            target
         };
         asyncrt::spawn(async move {
             let result = docker
@@ -1536,13 +1553,11 @@ impl ContainerEngine {
                 })
                 .map_err(|error| format!("{error:#}"));
             let mut state = cell_.state.lock().unwrap();
-            if state.run == run {
-                state.running = false;
-                state.revoke_duplex();
-                state.address = Address::None;
+            if state.run == run && state.watching_exit {
+                state.watching_exit = false;
+                state.revoke_route();
+                cell_.exit.send_replace(Some((run, result)));
             }
-            drop(state);
-            cell_.exit.send_replace(Some((run, result)));
         })
         .detach();
     }
@@ -1997,6 +2012,7 @@ impl ContainerEngine {
             .map(|record| record.id);
         if mode == Release::Destroy {
             if let Some(id) = &allocation {
+                state.revoke_route();
                 self.request_allocation_cleanup(cell, id)?;
             } else if !native {
                 self.allocations.request_legacy_cleanup(
@@ -2107,6 +2123,7 @@ impl ContainerEngine {
             serial: state.activation_serial,
         };
         if let Some(id) = &owner.allocation {
+            state.revoke_route();
             self.request_allocation_cleanup(cell, id)?;
         } else if !owner.native {
             self.allocations.request_legacy_cleanup(
@@ -2264,7 +2281,7 @@ impl ContainerEngine {
             }
             let result = async {
                 {
-                    let state = cell.state.lock().unwrap();
+                    let mut state = cell.state.lock().unwrap();
                     if state.inactivity_epoch != epoch
                         || state.activation_serial != ticket.activation.serial
                     {
@@ -2272,6 +2289,7 @@ impl ContainerEngine {
                     }
                     if let Some(id) = &ticket.allocation {
                         // persist before queue admission or any await that can time out.
+                        state.revoke_route();
                         engine.request_allocation_cleanup(&cell, id)?;
                     }
                 }
